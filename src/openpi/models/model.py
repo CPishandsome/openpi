@@ -99,6 +99,10 @@ class Observation(Generic[ArrayT]):
     # Tokenized prompt mask.
     tokenized_prompt_mask: at.Bool[ArrayT, "*b l"] | None = None
 
+    # Optional slot guidance for PyTorch pi0.5 adapter experiments.
+    slot_z: at.Float[ArrayT, "*b k d"] | None = None
+    slot_delta: at.Float[ArrayT, "*b k d"] | None = None
+
     # pi0-fast model specific fields.
 
     # Token auto-regressive mask (for FAST autoregressive model).
@@ -124,6 +128,8 @@ class Observation(Generic[ArrayT]):
             state=data["state"],
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
+            slot_z=data.get("slot_z"),
+            slot_delta=data.get("slot_delta"),
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
         )

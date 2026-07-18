@@ -9,6 +9,7 @@ import torch.nn.functional as F  # noqa: N812
 import openpi.models.gemma as _gemma
 from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
+from openpi.models_pytorch.slot_guidance_adapter import SlotChangeProjector, SlotCrossAttentionAdapter
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -109,7 +110,8 @@ class PI0Pytorch(nn.Module):
             self.action_time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
 
         torch.set_float32_matmul_precision("high")
-        if config.pytorch_compile_mode is not None:
+        self._init_slot_guidance(paligemma_config, action_expert_config)
+        if not self.slot_guidance_enabled and config.pytorch_compile_mode is not None:
             self.sample_actions = torch.compile(self.sample_actions, mode=config.pytorch_compile_mode)
 
         # Initialize gradient checkpointing flag
@@ -123,6 +125,122 @@ class PI0Pytorch(nn.Module):
                 raise ValueError(msg)
         except ImportError:
             raise ValueError(msg) from None
+
+    def _init_slot_guidance(self, paligemma_config, action_expert_config) -> None:
+        cfg = getattr(self.config, "slot_guidance", None)
+        self.slot_guidance_enabled = bool(getattr(cfg, "enabled", False))
+        self.slot_guidance_projector = None
+        self.slot_guidance_vlm_adapters = None
+        self.slot_guidance_action_adapters = None
+        self.slot_guidance_layer_indices: tuple[int, ...] = ()
+        self.slot_guidance_vlm_layer_indices: tuple[int, ...] = ()
+        self.slot_guidance_action_layer_indices: tuple[int, ...] = ()
+        if not self.slot_guidance_enabled:
+            return
+
+        target_streams = getattr(cfg, "target_streams", ("action",))
+        if isinstance(target_streams, str):
+            target_streams = (target_streams,)
+        target_streams = tuple(target_streams)
+        invalid = sorted(set(target_streams) - {"vlm", "action"})
+        if invalid:
+            raise ValueError(f"Unsupported slot guidance target streams: {invalid}")
+
+        depth = int(paligemma_config.depth)
+        explicit_layers = getattr(cfg, "layer_indices", None)
+        num_last_layers = int(getattr(cfg, "num_last_layers", 4))
+
+        def select_layer_indices(stream: str) -> tuple[int, ...]:
+            if explicit_layers is not None:
+                indices = tuple(int(i) for i in explicit_layers)
+                if stream == "vlm":
+                    indices = tuple(i for i in indices if i < depth - 1)
+                return indices
+            if num_last_layers <= 0:
+                return ()
+            if stream == "vlm":
+                end = depth - 1
+                start = max(0, end - num_last_layers)
+                return tuple(range(start, end))
+            start = max(0, depth - num_last_layers)
+            return tuple(range(start, depth))
+
+        layer_indices_by_stream = {stream: select_layer_indices(stream) for stream in target_streams}
+        for stream, indices in layer_indices_by_stream.items():
+            if not indices:
+                raise ValueError(f"Slot guidance is enabled for {stream!r} but no adapter layers were selected")
+            if min(indices) < 0 or max(indices) >= depth:
+                raise ValueError(f"Slot guidance {stream} layer indices {indices} are outside model depth {depth}")
+
+        self.slot_guidance_vlm_layer_indices = layer_indices_by_stream.get("vlm", ())
+        self.slot_guidance_action_layer_indices = layer_indices_by_stream.get("action", ())
+        self.slot_guidance_layer_indices = tuple(
+            sorted({i for indices in layer_indices_by_stream.values() for i in indices})
+        )
+
+        self.slot_guidance_projector = SlotChangeProjector(
+            slot_dim=int(getattr(cfg, "slot_dim", 256)),
+            cond_dim=int(getattr(cfg, "cond_dim", 256)),
+            dropout=float(getattr(cfg, "dropout", 0.0)),
+        )
+
+        def make_adapter(d_model: int, layer_indices: tuple[int, ...]) -> nn.ModuleDict:
+            return nn.ModuleDict(
+                {
+                    str(i): SlotCrossAttentionAdapter(
+                        d_model=d_model,
+                        cond_dim=int(getattr(cfg, "cond_dim", 256)),
+                        num_heads=int(getattr(cfg, "num_heads", 4)),
+                        bottleneck_dim=int(getattr(cfg, "bottleneck_dim", 128)),
+                        dropout=float(getattr(cfg, "dropout", 0.0)),
+                        gate_init=float(getattr(cfg, "gate_init", 0.0)),
+                        zero_init_up=bool(getattr(cfg, "zero_init_up", True)),
+                    )
+                    for i in layer_indices
+                }
+            )
+
+        if "vlm" in target_streams:
+            self.slot_guidance_vlm_adapters = make_adapter(
+                paligemma_config.width, self.slot_guidance_vlm_layer_indices
+            )
+        if "action" in target_streams:
+            self.slot_guidance_action_adapters = make_adapter(
+                action_expert_config.width, self.slot_guidance_action_layer_indices
+            )
+
+        if bool(getattr(cfg, "freeze_base_model", True)):
+            self._freeze_base_model_for_slot_guidance()
+
+    def _freeze_base_model_for_slot_guidance(self) -> None:
+        trainable_prefixes = (
+            "slot_guidance_projector",
+            "slot_guidance_vlm_adapters",
+            "slot_guidance_action_adapters",
+        )
+        for name, param in self.named_parameters():
+            param.requires_grad = name.startswith(trainable_prefixes)
+
+    def _slot_guidance_adapters(self) -> dict[str, nn.ModuleDict] | None:
+        if not self.slot_guidance_enabled:
+            return None
+        adapters = {}
+        if self.slot_guidance_vlm_adapters is not None:
+            adapters["vlm"] = self.slot_guidance_vlm_adapters
+        if self.slot_guidance_action_adapters is not None:
+            adapters["action"] = self.slot_guidance_action_adapters
+        return adapters
+
+    def _slot_condition(self, observation) -> torch.Tensor | None:
+        if not self.slot_guidance_enabled:
+            return None
+        slot_z = getattr(observation, "slot_z", None)
+        slot_delta = getattr(observation, "slot_delta", None)
+        if slot_z is None or slot_delta is None:
+            raise ValueError("Slot guidance is enabled but observation.slot_z or observation.slot_delta is missing")
+        if self.slot_guidance_projector is None:
+            raise ValueError("Slot guidance is enabled but the projector was not initialized")
+        return self.slot_guidance_projector(slot_z, slot_delta)
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
@@ -328,6 +446,7 @@ class PI0Pytorch(nn.Module):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
+        slot_condition = self._slot_condition(observation)
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
         if (
@@ -347,7 +466,7 @@ class PI0Pytorch(nn.Module):
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
         # Apply gradient checkpointing if enabled
-        def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
+        def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond, slot_condition):
             (_, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
@@ -355,11 +474,14 @@ class PI0Pytorch(nn.Module):
                 inputs_embeds=[prefix_embs, suffix_embs],
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
+                slot_condition=slot_condition,
+                slot_guidance_adapters=self._slot_guidance_adapters(),
+                slot_guidance_layer_indices=self.slot_guidance_layer_indices,
             )
             return suffix_out
 
         suffix_out = self._apply_checkpoint(
-            forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
+            forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond, slot_condition
         )
 
         suffix_out = suffix_out[:, -self.config.action_horizon :]
@@ -383,7 +505,28 @@ class PI0Pytorch(nn.Module):
 
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
 
+        slot_condition = self._slot_condition(observation)
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        if slot_condition is not None:
+            dt = -1.0 / num_steps
+            dt = torch.tensor(dt, dtype=torch.float32, device=device)
+            x_t = noise
+            time = torch.tensor(1.0, dtype=torch.float32, device=device)
+            while time >= -dt / 2:
+                expanded_time = time.expand(bsize)
+                v_t = self.denoise_step_full(
+                    prefix_embs,
+                    prefix_pad_masks,
+                    prefix_att_masks,
+                    state,
+                    x_t,
+                    expanded_time,
+                    slot_condition,
+                )
+                x_t = x_t + dt * v_t
+                time += dt
+            return x_t
+
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
@@ -457,6 +600,46 @@ class PI0Pytorch(nn.Module):
         )
 
         suffix_out = outputs_embeds[1]
+        suffix_out = suffix_out[:, -self.config.action_horizon :]
+        suffix_out = suffix_out.to(dtype=torch.float32)
+        return self.action_out_proj(suffix_out)
+
+    def denoise_step_full(
+        self,
+        prefix_embs,
+        prefix_pad_masks,
+        prefix_att_masks,
+        state,
+        x_t,
+        timestep,
+        slot_condition,
+    ):
+        """Denoising path used when slot guidance adapters need both prefix and suffix streams."""
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, timestep)
+        if (
+            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+            == torch.bfloat16
+        ):
+            suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
+            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+
+        pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
+        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+        position_ids = torch.cumsum(pad_masks, dim=1) - 1
+        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
+
+        (_, suffix_out), _ = self.paligemma_with_expert.forward(
+            attention_mask=att_2d_masks_4d,
+            position_ids=position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, suffix_embs],
+            use_cache=False,
+            adarms_cond=[None, adarms_cond],
+            slot_condition=slot_condition,
+            slot_guidance_adapters=self._slot_guidance_adapters(),
+            slot_guidance_layer_indices=self.slot_guidance_layer_indices,
+        )
         suffix_out = suffix_out[:, -self.config.action_horizon :]
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)

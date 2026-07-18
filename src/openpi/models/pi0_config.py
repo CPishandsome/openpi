@@ -16,6 +16,23 @@ if TYPE_CHECKING:
 
 
 @dataclasses.dataclass(frozen=True)
+class SlotGuidanceConfig:
+    enabled: bool = False
+    target_streams: tuple[str, ...] = ("action",)
+    slot_dim: int = 256
+    num_slots: int = 8
+    cond_dim: int = 256
+    num_heads: int = 4
+    bottleneck_dim: int = 128
+    dropout: float = 0.0
+    num_last_layers: int = 4
+    layer_indices: tuple[int, ...] | None = None
+    gate_init: float = 0.0
+    zero_init_up: bool = True
+    freeze_base_model: bool = True
+
+
+@dataclasses.dataclass(frozen=True)
 class Pi0Config(_model.BaseModelConfig):
     dtype: str = "bfloat16"
     paligemma_variant: _gemma.Variant = "gemma_2b"
@@ -33,6 +50,7 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     pytorch_compile_mode: str | None = "max-autotune"
+    slot_guidance: SlotGuidanceConfig = dataclasses.field(default_factory=SlotGuidanceConfig)
 
     def __post_init__(self):
         if self.max_token_len is None:

@@ -95,6 +95,9 @@ class PaliGemmaWithExpertModel(nn.Module):
         inputs_embeds: list[torch.FloatTensor] | None = None,
         use_cache: bool | None = None,
         adarms_cond: list[torch.Tensor] | None = None,
+        slot_condition: torch.Tensor | None = None,
+        slot_guidance_adapters: dict[str, nn.ModuleDict] | None = None,
+        slot_guidance_layer_indices: tuple[int, ...] | None = None,
     ):
         if adarms_cond is None:
             adarms_cond = [None, None]
@@ -233,6 +236,21 @@ class PaliGemmaWithExpertModel(nn.Module):
                     out_emb = modeling_gemma._gated_residual(after_first_residual, out_emb, gate)  # noqa: SLF001
                     outputs_embeds.append(out_emb)
                     start_pos = end_pos
+
+                if (
+                    slot_condition is not None
+                    and slot_guidance_adapters
+                    and layer_idx in set(slot_guidance_layer_indices or ())
+                ):
+                    key = str(layer_idx)
+                    if "vlm" in slot_guidance_adapters and key in slot_guidance_adapters["vlm"]:
+                        outputs_embeds[0] = slot_guidance_adapters["vlm"][key](
+                            outputs_embeds[0], slot_condition
+                        )
+                    if "action" in slot_guidance_adapters and key in slot_guidance_adapters["action"]:
+                        outputs_embeds[1] = slot_guidance_adapters["action"][key](
+                            outputs_embeds[1], slot_condition
+                        )
 
                 return outputs_embeds
 
